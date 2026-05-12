@@ -37,8 +37,15 @@ var isTouching: Bool = false
 var lastClickTime: Date = Date.distantPast
 let debounceInterval: TimeInterval = 0.05 // 50ms debounce
 
+// Fenêtre cible verrouillée au touch begin pour le mode backgroundClick.
+struct TouchTarget {
+    let pid: pid_t
+    let windowID: CGWindowID
+    let windowBounds: CGRect
+}
+
 // ============================================
-// Machine à états du geste (mode moveCursorAndClick)
+// Machine à états du geste partagée par tous les modes
 //
 // Sur touch begin on diffère toute action et le hold timer décide :
 //   • tap rapide       → left click au point de relâchement
@@ -51,11 +58,27 @@ struct Gesture {
     var dragActive: Bool = false
     var holdFired: Bool = false
     var lastDragPoint: CGPoint
+    // Spécifique moveCursorAndClick : position à restaurer après le clic.
     var savedCursorPosition: CGPoint = .zero
+    // Spécifique backgroundClick : fenêtre cible verrouillée au touch begin.
+    var target: TouchTarget? = nil
 
     init(beginPoint: CGPoint) {
         self.beginPoint = beginPoint
         self.lastDragPoint = beginPoint
+    }
+
+    enum BgButton {
+        case left, right
+        var downType: NSEvent.EventType {
+            switch self { case .left: return .leftMouseDown ; case .right: return .rightMouseDown }
+        }
+        var upType: NSEvent.EventType {
+            switch self { case .left: return .leftMouseUp ; case .right: return .rightMouseUp }
+        }
+        var number: Int64 {
+            switch self { case .left: return 0 ; case .right: return 1 }
+        }
     }
 }
 var currentGesture: Gesture? = nil
@@ -68,8 +91,9 @@ let dragMoveThresholdPx: CGFloat = 4   // pixels écran — tout mouvement faibl
 // Mode de fonctionnement
 // ============================================
 enum ClickMode {
-    case moveCursorAndClick  // Téléporte le curseur puis clique
-    case clickInPlace        // Clique sans bouger le curseur (peut ne pas marcher avec toutes les apps)
+    case moveCursorAndClick  // Téléporte le curseur puis clique (visible).
+    case clickInPlace        // Clique sans bouger le curseur via cghidEventTap (peu fiable).
+    case backgroundClick     // Route per-pid via SLEventPostToPid/CGEventPostToPid — ne bouge JAMAIS le curseur.
 }
 var clickMode: ClickMode = .moveCursorAndClick
 
@@ -96,6 +120,282 @@ func convertToScreenCoordinates(rawX: Int, rawY: Int) -> CGPoint {
     let screenY = screenOffsetY + (normalizedY * screenHeight)
     
     return CGPoint(x: screenX, y: screenY)
+}
+
+// ============================================
+// Pont vers les SPIs privées de SkyLight.framework
+// (chargées une seule fois via dlopen + dlsym — aucune
+//  dépendance externe, le framework est déjà sur le Mac)
+//
+// Technique inspirée de l'écriture publique de trycua/cua :
+// https://github.com/trycua/cua/blob/main/blog/inside-macos-window-internals.md
+// ============================================
+
+enum SkyLight {
+    typealias PostToPidFn     = @convention(c) (pid_t, CGEvent) -> Void
+    typealias SetIntFieldFn   = @convention(c) (CGEvent, UInt32, Int64) -> Void
+    typealias SetWindowLocFn  = @convention(c) (CGEvent, CGPoint) -> Void
+    typealias MainConnIDFn    = @convention(c) () -> UInt32
+    typealias GetFrontProcessFn = @convention(c) (UnsafeMutableRawPointer) -> Int32
+    typealias PostEventRecordFn = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt8>) -> Int32
+    typealias GetWindowOwnerFn  = @convention(c) (UInt32, UInt32, UnsafeMutablePointer<UInt32>) -> Int32
+    typealias GetConnPSNFn      = @convention(c) (UInt32, UnsafeMutableRawPointer) -> Int32
+
+    static let handle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+        RTLD_LAZY
+    )
+
+    static func sym<T>(_ name: String, as _: T.Type) -> T? {
+        guard let p = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else { return nil }
+        return unsafeBitCast(p, to: T.self)
+    }
+
+    static let postToPid:        PostToPidFn?       = { _ = handle; return sym("SLEventPostToPid", as: PostToPidFn.self) }()
+    static let setIntField:      SetIntFieldFn?     = { _ = handle; return sym("SLEventSetIntegerValueField", as: SetIntFieldFn.self) }()
+    static let setWindowLoc:     SetWindowLocFn?    = { _ = handle; return sym("CGEventSetWindowLocation", as: SetWindowLocFn.self) }()
+    static let mainConnID:       MainConnIDFn?      = { _ = handle; return sym("CGSMainConnectionID", as: MainConnIDFn.self) }()
+    static let getFrontProcess:  GetFrontProcessFn? = { _ = handle; return sym("_SLPSGetFrontProcess", as: GetFrontProcessFn.self) }()
+    static let postEventRecord:  PostEventRecordFn? = { _ = handle; return sym("SLPSPostEventRecordTo", as: PostEventRecordFn.self) }()
+    static let getWindowOwner:   GetWindowOwnerFn?  = { _ = handle; return sym("SLSGetWindowOwner", as: GetWindowOwnerFn.self) }()
+    static let getConnPSN:       GetConnPSNFn?      = { _ = handle; return sym("SLSGetConnectionPSN", as: GetConnPSNFn.self) }()
+
+    static func psn(forWindowID windowID: CGWindowID, into buffer: UnsafeMutableRawPointer) -> Bool {
+        guard let mainConn = mainConnID, let owner = getWindowOwner, let toPSN = getConnPSN else {
+            return false
+        }
+        var ownerCid: UInt32 = 0
+        guard owner(mainConn(), UInt32(windowID), &ownerCid) == 0 else { return false }
+        return toPSN(ownerCid, buffer) == 0
+    }
+
+    static var available: Bool {
+        postToPid != nil && setIntField != nil && setWindowLoc != nil
+    }
+}
+
+// ============================================
+// Focus sans raise (recette yabai, portée minimaliste)
+// Met l'app cible en état "AppKit-active" sans demander à
+// WindowServer de remonter la fenêtre ni de suivre l'espace.
+// Indispensable pour que Chrome/Electron accepte les clics
+// synthétiques comme entrée utilisateur fiable.
+// ============================================
+
+func activateWithoutRaise(pid: pid_t, windowID: CGWindowID) -> Bool {
+    guard let getFront = SkyLight.getFrontProcess,
+          let postRecord = SkyLight.postEventRecord else { return false }
+
+    var prevPSN = [UInt32](repeating: 0, count: 2)
+    var tgtPSN  = [UInt32](repeating: 0, count: 2)
+
+    let prevOK = prevPSN.withUnsafeMutableBytes { raw -> Bool in
+        getFront(raw.baseAddress!) == 0
+    }
+    guard prevOK else { return false }
+
+    let tgtOK = tgtPSN.withUnsafeMutableBytes { raw -> Bool in
+        SkyLight.psn(forWindowID: windowID, into: raw.baseAddress!)
+    }
+    guard tgtOK else { return false }
+
+    // Buffer 248 octets : opcode 0xF8/0x0D, windowID @ 0x3C, marqueur focus/defocus @ 0x8A.
+    var buf = [UInt8](repeating: 0, count: 0xF8)
+    buf[0x04] = 0xF8
+    buf[0x08] = 0x0D
+    let wid = UInt32(windowID)
+    buf[0x3C] = UInt8(wid        & 0xFF)
+    buf[0x3D] = UInt8((wid >> 8)  & 0xFF)
+    buf[0x3E] = UInt8((wid >> 16) & 0xFF)
+    buf[0x3F] = UInt8((wid >> 24) & 0xFF)
+
+    buf[0x8A] = 0x02 // Defocus l'ancien front
+    let defocusOK = prevPSN.withUnsafeBytes { psnRaw -> Bool in
+        buf.withUnsafeBufferPointer { bp in
+            postRecord(psnRaw.baseAddress!, bp.baseAddress!) == 0
+        }
+    }
+
+    buf[0x8A] = 0x01 // Focus la cible
+    let focusOK = tgtPSN.withUnsafeBytes { psnRaw -> Bool in
+        buf.withUnsafeBufferPointer { bp in
+            postRecord(psnRaw.baseAddress!, bp.baseAddress!) == 0
+        }
+    }
+
+    return defocusOK && focusOK
+}
+
+// ============================================
+// Recherche de la fenêtre sous un point écran
+// ============================================
+
+func windowAtPoint(_ point: CGPoint) -> TouchTarget? {
+    guard let raw = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+    ) as? [[String: Any]] else { return nil }
+
+    let ownPid = getpid()
+    for entry in raw {
+        let layer = entry[kCGWindowLayer as String] as? Int ?? 0
+        guard layer == 0 else { continue }
+        guard let pidVal = entry[kCGWindowOwnerPID as String] as? Int else { continue }
+        let pid = pid_t(pidVal)
+        if pid == ownPid { continue }
+        guard let id = entry[kCGWindowNumber as String] as? Int,
+              let b  = entry[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+
+        let bounds = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0,
+                            width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+        guard bounds.width > 1, bounds.height > 1 else { continue }
+
+        if bounds.contains(point) {
+            return TouchTarget(pid: pid, windowID: CGWindowID(id), windowBounds: bounds)
+        }
+    }
+    return nil
+}
+
+// ============================================
+// Helpers backgroundClick : construction + post d'événements per-pid
+// ============================================
+
+func bgWindowLocal(_ point: CGPoint, target: TouchTarget) -> CGPoint {
+    CGPoint(x: point.x - target.windowBounds.origin.x,
+            y: point.y - target.windowBounds.origin.y)
+}
+
+/// Construit un CGEvent souris via le pont NSEvent → CGEvent.
+/// Chromium filtre les CGEvents bruts mais accepte les events bridgés depuis NSEvent.
+func makeMouseEvent(type: NSEvent.EventType,
+                    windowNumber: Int,
+                    clickCount: Int) -> CGEvent? {
+    guard let ns = NSEvent.mouseEvent(
+        with: type,
+        location: .zero,
+        modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: windowNumber,
+        context: nil,
+        eventNumber: 0,
+        clickCount: clickCount,
+        pressure: 1.0
+    ) else { return nil }
+    return ns.cgEvent
+}
+
+/// Stampe les champs nécessaires pour qu'AppKit/Chromium acceptent l'événement.
+func stampEvent(_ event: CGEvent,
+                screenPoint: CGPoint,
+                windowLocalPoint: CGPoint,
+                windowID: CGWindowID,
+                pid: pid_t,
+                clickState: Int64 = 1,
+                buttonNumber: Int64 = 0) {
+    event.location = screenPoint
+    event.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+    event.setIntegerValueField(.mouseEventSubtype, value: 3) // NSEventSubtypeMouseEvent
+    event.setIntegerValueField(.mouseEventClickState, value: clickState)
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
+    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+                                value: Int64(windowID))
+    SkyLight.setWindowLoc?(event, windowLocalPoint)
+    SkyLight.setIntField?(event, 40, Int64(pid)) // champ "pid" attendu par Chromium
+}
+
+/// Poste un event aux deux chemins per-pid : SkyLight (Chromium) + CGEvent.postToPid
+/// (AppKit). Aucun des deux ne bouge le curseur réel.
+func postToTarget(_ event: CGEvent, pid: pid_t) {
+    event.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    SkyLight.postToPid?(pid, event)
+    event.postToPid(pid)
+}
+
+/// Étape "prep" : verrouille la cible, fait focus-without-raise + mouseMoved +
+/// amorce off-screen pour ouvrir la porte d'activation utilisateur de Chromium.
+/// NE poste PAS de mouseDown — c'est la machine à états qui décide quand cliquer.
+func bgPrime(at point: CGPoint, gesture: inout Gesture) {
+    guard let tgt = windowAtPoint(point) else {
+        print("⚠️  Aucune fenêtre sous (\(Int(point.x)), \(Int(point.y))) — geste ignoré")
+        return
+    }
+    gesture.target = tgt
+    let localPt = bgWindowLocal(point, target: tgt)
+    let winNum = Int(tgt.windowID)
+
+    _ = activateWithoutRaise(pid: tgt.pid, windowID: tgt.windowID)
+    usleep(50_000)
+
+    if let move = makeMouseEvent(type: .mouseMoved, windowNumber: winNum, clickCount: 0) {
+        stampEvent(move, screenPoint: point, windowLocalPoint: localPt,
+                   windowID: tgt.windowID, pid: tgt.pid, clickState: 0)
+        postToTarget(move, pid: tgt.pid)
+    }
+    usleep(15_000)
+
+    let primerPt = CGPoint(x: -1, y: -1)
+    if let pDown = makeMouseEvent(type: .leftMouseDown, windowNumber: winNum, clickCount: 1),
+       let pUp   = makeMouseEvent(type: .leftMouseUp,   windowNumber: winNum, clickCount: 1) {
+        stampEvent(pDown, screenPoint: primerPt, windowLocalPoint: primerPt,
+                   windowID: tgt.windowID, pid: tgt.pid)
+        stampEvent(pUp,   screenPoint: primerPt, windowLocalPoint: primerPt,
+                   windowID: tgt.windowID, pid: tgt.pid)
+        postToTarget(pDown, pid: tgt.pid)
+        usleep(1_000)
+        postToTarget(pUp, pid: tgt.pid)
+    }
+}
+
+func bgPostClickPair(button: Gesture.BgButton, at point: CGPoint, gesture: Gesture) {
+    guard let tgt = gesture.target else { return }
+    let localPt = bgWindowLocal(point, target: tgt)
+    let winNum = Int(tgt.windowID)
+
+    guard let down = makeMouseEvent(type: button.downType, windowNumber: winNum, clickCount: 1),
+          let up   = makeMouseEvent(type: button.upType,   windowNumber: winNum, clickCount: 1)
+    else { return }
+
+    stampEvent(down, screenPoint: point, windowLocalPoint: localPt,
+               windowID: tgt.windowID, pid: tgt.pid, buttonNumber: button.number)
+    stampEvent(up,   screenPoint: point, windowLocalPoint: localPt,
+               windowID: tgt.windowID, pid: tgt.pid, buttonNumber: button.number)
+    postToTarget(down, pid: tgt.pid)
+    usleep(1_000)
+    postToTarget(up, pid: tgt.pid)
+}
+
+func bgPostMouseDown(at point: CGPoint, gesture: Gesture) {
+    guard let tgt = gesture.target else { return }
+    let localPt = bgWindowLocal(point, target: tgt)
+    let winNum = Int(tgt.windowID)
+    if let down = makeMouseEvent(type: .leftMouseDown, windowNumber: winNum, clickCount: 1) {
+        stampEvent(down, screenPoint: point, windowLocalPoint: localPt,
+                   windowID: tgt.windowID, pid: tgt.pid)
+        postToTarget(down, pid: tgt.pid)
+    }
+}
+
+func bgPostMouseDragged(at point: CGPoint, gesture: Gesture) {
+    guard let tgt = gesture.target else { return }
+    let localPt = bgWindowLocal(point, target: tgt)
+    let winNum = Int(tgt.windowID)
+    if let drag = makeMouseEvent(type: .leftMouseDragged, windowNumber: winNum, clickCount: 1) {
+        stampEvent(drag, screenPoint: point, windowLocalPoint: localPt,
+                   windowID: tgt.windowID, pid: tgt.pid)
+        postToTarget(drag, pid: tgt.pid)
+    }
+}
+
+func bgPostMouseUp(at point: CGPoint, gesture: Gesture) {
+    guard let tgt = gesture.target else { return }
+    let localPt = bgWindowLocal(point, target: tgt)
+    let winNum = Int(tgt.windowID)
+    if let up = makeMouseEvent(type: .leftMouseUp, windowNumber: winNum, clickCount: 1) {
+        stampEvent(up, screenPoint: point, windowLocalPoint: localPt,
+                   windowID: tgt.windowID, pid: tgt.pid)
+        postToTarget(up, pid: tgt.pid)
+    }
 }
 
 // ============================================
@@ -144,7 +444,10 @@ func postMouseEvent(_ type: CGEventType, at point: CGPoint, button: CGMouseButto
 // ============================================
 
 func gestureBegin(at point: CGPoint, gesture: inout Gesture) {
-    // No-op pour moveCursorAndClick : la préparation se fait au moment du clic.
+    if clickMode == .backgroundClick {
+        bgPrime(at: point, gesture: &gesture)
+    }
+    // moveCursorAndClick / clickInPlace : no-op, prep se fait au moment du clic.
 }
 
 func gestureTap(at point: CGPoint, gesture: inout Gesture) {
@@ -152,41 +455,93 @@ func gestureTap(at point: CGPoint, gesture: inout Gesture) {
     guard now.timeIntervalSince(lastClickTime) > debounceInterval else { return }
     lastClickTime = now
 
-    beginCursorWarp(to: point, gesture: &gesture)
-    postMouseEvent(.leftMouseDown, at: point, button: .left)
-    usleep(20_000)
-    postMouseEvent(.leftMouseUp, at: point, button: .left)
-    endCursorWarp(gesture: gesture)
+    switch clickMode {
+    case .moveCursorAndClick:
+        beginCursorWarp(to: point, gesture: &gesture)
+        postMouseEvent(.leftMouseDown, at: point, button: .left)
+        usleep(20_000)
+        postMouseEvent(.leftMouseUp, at: point, button: .left)
+        endCursorWarp(gesture: gesture)
+        print("🖱️  Tap → left click @ (\(Int(point.x)), \(Int(point.y)))")
 
-    print("🖱️  Tap → left click @ (\(Int(point.x)), \(Int(point.y)))")
+    case .backgroundClick:
+        guard let tgt = gesture.target else { return }
+        bgPostClickPair(button: .left, at: point, gesture: gesture)
+        print("🖱️  Tap → bg left @ (\(Int(point.x)), \(Int(point.y))) → pid=\(tgt.pid) wid=\(tgt.windowID)")
+
+    case .clickInPlace:
+        return
+    }
 }
 
 func gestureLongPress(at point: CGPoint, gesture: inout Gesture) {
-    beginCursorWarp(to: point, gesture: &gesture)
-    postMouseEvent(.rightMouseDown, at: point, button: .right)
-    usleep(20_000)
-    postMouseEvent(.rightMouseUp, at: point, button: .right)
-    endCursorWarp(gesture: gesture)
+    switch clickMode {
+    case .moveCursorAndClick:
+        beginCursorWarp(to: point, gesture: &gesture)
+        postMouseEvent(.rightMouseDown, at: point, button: .right)
+        usleep(20_000)
+        postMouseEvent(.rightMouseUp, at: point, button: .right)
+        endCursorWarp(gesture: gesture)
+        print("🖱️  Long-press → right click @ (\(Int(point.x)), \(Int(point.y)))")
 
-    print("🖱️  Long-press → right click @ (\(Int(point.x)), \(Int(point.y)))")
+    case .backgroundClick:
+        guard let tgt = gesture.target else { return }
+        bgPostClickPair(button: .right, at: point, gesture: gesture)
+        print("🖱️  Long-press → bg right @ (\(Int(point.x)), \(Int(point.y))) → pid=\(tgt.pid) wid=\(tgt.windowID)")
+
+    case .clickInPlace:
+        return
+    }
 }
 
 func gestureDragBegin(at point: CGPoint, gesture: inout Gesture) {
-    beginCursorWarp(to: point, gesture: &gesture)
-    postMouseEvent(.leftMouseDown, at: point, button: .left)
-    print("🖱️  Drag start @ (\(Int(point.x)), \(Int(point.y)))")
+    switch clickMode {
+    case .moveCursorAndClick:
+        beginCursorWarp(to: point, gesture: &gesture)
+        postMouseEvent(.leftMouseDown, at: point, button: .left)
+        print("🖱️  Drag start @ (\(Int(point.x)), \(Int(point.y)))")
+
+    case .backgroundClick:
+        guard let tgt = gesture.target else { return }
+        bgPostMouseDown(at: point, gesture: gesture)
+        print("🖱️  Drag start → pid=\(tgt.pid) wid=\(tgt.windowID) @ (\(Int(point.x)), \(Int(point.y)))")
+
+    case .clickInPlace:
+        return
+    }
 }
 
 func gestureDragMove(to point: CGPoint, gesture: inout Gesture) {
-    CGWarpMouseCursorPosition(point)
-    postMouseEvent(.leftMouseDragged, at: point, button: .left)
+    switch clickMode {
+    case .moveCursorAndClick:
+        CGWarpMouseCursorPosition(point)
+        postMouseEvent(.leftMouseDragged, at: point, button: .left)
+
+    case .backgroundClick:
+        bgPostMouseDragged(at: point, gesture: gesture)
+
+    case .clickInPlace:
+        return
+    }
     gesture.lastDragPoint = point
 }
 
 func gestureDragEnd(at point: CGPoint, gesture: Gesture) {
-    postMouseEvent(.leftMouseUp, at: point, button: .left)
-    endCursorWarp(gesture: gesture)
-    print("🖱️  Drag end @ (\(Int(point.x)), \(Int(point.y)))")
+    switch clickMode {
+    case .moveCursorAndClick:
+        postMouseEvent(.leftMouseUp, at: point, button: .left)
+        endCursorWarp(gesture: gesture)
+        print("🖱️  Drag end @ (\(Int(point.x)), \(Int(point.y)))")
+
+    case .backgroundClick:
+        bgPostMouseUp(at: point, gesture: gesture)
+        if let tgt = gesture.target {
+            print("🖱️  Drag end → pid=\(tgt.pid) wid=\(tgt.windowID) @ (\(Int(point.x)), \(Int(point.y)))")
+        }
+
+    case .clickInPlace:
+        return
+    }
 }
 
 // ============================================
@@ -297,6 +652,11 @@ func injectClick(at point: CGPoint) {
 
     case .clickInPlace:
         break // Ne pas bouger le curseur
+
+    case .backgroundClick:
+        // La callback HID route .backgroundClick via la machine à états avant
+        // d'appeler injectClick. Présent uniquement pour satisfaire l'exhaustivité.
+        return
     }
 
     // Créer et poster les événements souris
@@ -636,12 +996,27 @@ func main() {
 
     // Initialiser l'observer pour les changements d'écran
     screenObserver = ScreenChangeObserver()
-    
+
+    let modeLabel: String
+    switch clickMode {
+    case .moveCursorAndClick: modeLabel = "Déplacer curseur + clic"
+    case .clickInPlace:       modeLabel = "Clic sur place (cghidEventTap)"
+    case .backgroundClick:    modeLabel = "Background (per-pid, ne bouge JAMAIS le curseur)"
+    }
+
+    if clickMode == .backgroundClick {
+        if SkyLight.available {
+            print("🛰️  SkyLight SPIs résolues — chemin per-pid prêt")
+        } else {
+            print("⚠️  SkyLight.framework introuvable — backgroundClick ne peut pas démarrer")
+        }
+    }
+
     print("""
-    
+
     📊 Configuration actuelle:
        Touchscreen: X=[0, \(Int(touchscreenMaxX))], Y=[0, \(Int(touchscreenMaxY))]
-       Mode clic: \(clickMode == .moveCursorAndClick ? "Déplacer curseur + clic" : "Clic sans déplacer")
+       Mode clic: \(modeLabel)
        Mode capture: \(captureMode == .exclusive ? "EXCLUSIF (bloque événements système)" : "PARTAGÉ (peut causer des doubles clics)")
     
     ⚠️  Si les clics ne sont pas à la bonne position, ajuste les valeurs
