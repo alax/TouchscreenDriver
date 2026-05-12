@@ -234,17 +234,28 @@ func setupScreen() {
 var xeneonDisplayID: CGDirectDisplayID = 0
 
 func findXeneonDisplayID() {
-    // Trouver l'ID du display Xeneon au démarrage
+    // L'ID CGDirectDisplay du targetScreen identifié dans setupScreen() est
+    // stocké dans son deviceDescription sous la clé "NSScreenNumber". C'est
+    // la source autoritative — bien plus fiable que de prendre "le premier
+    // display non-principal", qui se trompe dès qu'il y a 3+ écrans.
+    if let screen = targetScreen,
+       let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+        xeneonDisplayID = CGDirectDisplayID(num.uint32Value)
+        print("🆔 Xeneon display ID: \(xeneonDisplayID)")
+        return
+    }
+
+    // Fallback : premier display non-principal (l'ancienne heuristique).
     var displayCount: UInt32 = 0
     CGGetActiveDisplayList(0, nil, &displayCount)
 
     var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
     CGGetActiveDisplayList(displayCount, &displays, &displayCount)
 
-    // Prendre le display qui n'est pas le principal
     for display in displays {
         if display != CGMainDisplayID() {
             xeneonDisplayID = display
+            print("⚠️  Xeneon display ID (fallback non-main): \(xeneonDisplayID)")
             break
         }
     }
