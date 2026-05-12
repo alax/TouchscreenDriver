@@ -91,8 +91,7 @@ let dragMoveThresholdPx: CGFloat = 4   // pixels écran — tout mouvement faibl
 // Mode de fonctionnement
 // ============================================
 enum ClickMode {
-    case moveCursorAndClick  // Téléporte le curseur puis clique (visible).
-    case clickInPlace        // Clique sans bouger le curseur via cghidEventTap (peu fiable).
+    case moveCursorAndClick  // Téléporte le curseur puis clique (visible). Requis pour reposit. de fenêtres.
     case backgroundClick     // Route per-pid via SLEventPostToPid/CGEventPostToPid — ne bouge JAMAIS le curseur.
 }
 var clickMode: ClickMode = .moveCursorAndClick
@@ -447,7 +446,7 @@ func gestureBegin(at point: CGPoint, gesture: inout Gesture) {
     if clickMode == .backgroundClick {
         bgPrime(at: point, gesture: &gesture)
     }
-    // moveCursorAndClick / clickInPlace : no-op, prep se fait au moment du clic.
+    // moveCursorAndClick : no-op, la prep se fait au moment du clic.
 }
 
 func gestureTap(at point: CGPoint, gesture: inout Gesture) {
@@ -469,8 +468,6 @@ func gestureTap(at point: CGPoint, gesture: inout Gesture) {
         bgPostClickPair(button: .left, at: point, gesture: gesture)
         print("🖱️  Tap → bg left @ (\(Int(point.x)), \(Int(point.y))) → pid=\(tgt.pid) wid=\(tgt.windowID)")
 
-    case .clickInPlace:
-        return
     }
 }
 
@@ -489,8 +486,6 @@ func gestureLongPress(at point: CGPoint, gesture: inout Gesture) {
         bgPostClickPair(button: .right, at: point, gesture: gesture)
         print("🖱️  Long-press → bg right @ (\(Int(point.x)), \(Int(point.y))) → pid=\(tgt.pid) wid=\(tgt.windowID)")
 
-    case .clickInPlace:
-        return
     }
 }
 
@@ -506,8 +501,6 @@ func gestureDragBegin(at point: CGPoint, gesture: inout Gesture) {
         bgPostMouseDown(at: point, gesture: gesture)
         print("🖱️  Drag start → pid=\(tgt.pid) wid=\(tgt.windowID) @ (\(Int(point.x)), \(Int(point.y)))")
 
-    case .clickInPlace:
-        return
     }
 }
 
@@ -520,8 +513,6 @@ func gestureDragMove(to point: CGPoint, gesture: inout Gesture) {
     case .backgroundClick:
         bgPostMouseDragged(at: point, gesture: gesture)
 
-    case .clickInPlace:
-        return
     }
     gesture.lastDragPoint = point
 }
@@ -539,8 +530,6 @@ func gestureDragEnd(at point: CGPoint, gesture: Gesture) {
             print("🖱️  Drag end → pid=\(tgt.pid) wid=\(tgt.windowID) @ (\(Int(point.x)), \(Int(point.y)))")
         }
 
-    case .clickInPlace:
-        return
     }
 }
 
@@ -613,101 +602,6 @@ func handleTouchTransition(wasTouching: Bool, isTouching: Bool, screenPoint: CGP
     }
 }
 
-func injectClick(at point: CGPoint) {
-    // Vérifier le debounce
-    let now = Date()
-    guard now.timeIntervalSince(lastClickTime) > debounceInterval else { return }
-    lastClickTime = now
-
-    // Sauvegarder la position actuelle du curseur
-    let originalPosition = NSEvent.mouseLocation
-    // Convertir de NSScreen (origine bas-gauche) vers CG (origine haut-gauche)
-    let mainScreenHeight = NSScreen.screens[0].frame.height
-    let originalCGPosition = CGPoint(x: originalPosition.x, y: mainScreenHeight - originalPosition.y)
-
-    switch clickMode {
-    case .moveCursorAndClick:
-        // Cacher le curseur pour éviter le curseur fantôme
-        CGDisplayHideCursor(CGMainDisplayID())
-
-        // Téléporter le curseur
-        CGWarpMouseCursorPosition(point)
-
-        // Petit délai pour que le système enregistre la position
-        usleep(10000) // 10ms
-
-        // Poster un mouseMoved explicite : CGWarpMouseCursorPosition est une
-        // API de positionnement, pas un CGEvent — elle déplace le curseur mais
-        // ne génère AUCUN événement de mouvement. Les apps qui écoutent le
-        // flux d'événements (Moonlight, jeux en streaming, RDP/VNC, anti-cheat)
-        // ratent donc complètement le déplacement. On poste un mouseMoved
-        // CGEvent via cghidEventTap pour qu'elles voient le curseur arriver.
-        if let moveEvent = CGEvent(mouseEventSource: nil,
-                                    mouseType: .mouseMoved,
-                                    mouseCursorPosition: point,
-                                    mouseButton: .left) {
-            moveEvent.post(tap: .cghidEventTap)
-            usleep(10000) // 10ms pour que l'app traite le mouvement avant le clic
-        }
-
-    case .clickInPlace:
-        break // Ne pas bouger le curseur
-
-    case .backgroundClick:
-        // La callback HID route .backgroundClick via la machine à états avant
-        // d'appeler injectClick. Présent uniquement pour satisfaire l'exhaustivité.
-        return
-    }
-
-    // Créer et poster les événements souris
-    guard let mouseDown = CGEvent(mouseEventSource: nil,
-                                   mouseType: .leftMouseDown,
-                                   mouseCursorPosition: point,
-                                   mouseButton: .left) else {
-        print("❌ Erreur création événement mouseDown")
-        return
-    }
-
-    guard let mouseUp = CGEvent(mouseEventSource: nil,
-                                 mouseType: .leftMouseUp,
-                                 mouseCursorPosition: point,
-                                 mouseButton: .left) else {
-        print("❌ Erreur création événement mouseUp")
-        return
-    }
-
-    // Poster les événements
-    mouseDown.post(tap: .cghidEventTap)
-    usleep(20000) // 20ms entre down et up
-    mouseUp.post(tap: .cghidEventTap)
-
-    // Restaurer la position originale du curseur
-    if clickMode == .moveCursorAndClick {
-        usleep(10000) // 10ms avant de restaurer
-        CGWarpMouseCursorPosition(originalCGPosition)
-
-        // Réafficher le curseur
-        CGDisplayShowCursor(CGMainDisplayID())
-    }
-
-    print("🖱️  Clic injecté à (\(Int(point.x)), \(Int(point.y)))")
-}
-
-func injectDrag(to point: CGPoint) {
-    guard let dragEvent = CGEvent(mouseEventSource: nil,
-                                   mouseType: .leftMouseDragged,
-                                   mouseCursorPosition: point,
-                                   mouseButton: .left) else {
-        return
-    }
-    
-    if clickMode == .moveCursorAndClick {
-        CGWarpMouseCursorPosition(point)
-    }
-    
-    dragEvent.post(tap: .cghidEventTap)
-}
-
 // ============================================
 // Callback HID
 // ============================================
@@ -750,29 +644,16 @@ func hidInputCallback(context: UnsafeMutableRawPointer?,
     if isTouchButton {
         let wasTouching = isTouching
         isTouching = intValue != 0
-
-        if clickMode == .clickInPlace {
-            // Comportement historique non-modifié pour ce mode.
-            switch (wasTouching, isTouching) {
-            case (false, true): injectClick(at: screenPoint)
-            default: break
-            }
-        } else {
-            handleTouchTransition(wasTouching: wasTouching,
-                                   isTouching: isTouching,
-                                   screenPoint: screenPoint)
-        }
+        handleTouchTransition(wasTouching: wasTouching,
+                              isTouching: isTouching,
+                              screenPoint: screenPoint)
     } else if isCoordUpdate && isTouching {
         // Update X ou Y pendant un maintien = mouvement. Une vraie "frame" HID arrive en
         // deux callbacks (X puis Y), donc on dispatch potentiellement deux fois par frame
         // physique — inoffensif : la machine à états gère le drag idempotemment.
-        if clickMode == .clickInPlace {
-            injectDrag(to: screenPoint)
-        } else {
-            handleTouchTransition(wasTouching: true,
-                                   isTouching: true,
-                                   screenPoint: screenPoint)
-        }
+        handleTouchTransition(wasTouching: true,
+                              isTouching: true,
+                              screenPoint: screenPoint)
     }
 }
 
@@ -1000,7 +881,6 @@ func main() {
     let modeLabel: String
     switch clickMode {
     case .moveCursorAndClick: modeLabel = "Déplacer curseur + clic"
-    case .clickInPlace:       modeLabel = "Clic sur place (cghidEventTap)"
     case .backgroundClick:    modeLabel = "Background (per-pid, ne bouge JAMAIS le curseur)"
     }
 
