@@ -38,6 +38,33 @@ var lastClickTime: Date = Date.distantPast
 let debounceInterval: TimeInterval = 0.05 // 50ms debounce
 
 // ============================================
+// Machine à états du geste (mode moveCursorAndClick)
+//
+// Sur touch begin on diffère toute action et le hold timer décide :
+//   • tap rapide       → left click au point de relâchement
+//   • maintien long    → right click au point initial (fired par timer)
+//   • tap + glissement → drag (left mouseDown au seuil, mouseUp à la levée)
+// ============================================
+
+struct Gesture {
+    let beginPoint: CGPoint
+    var dragActive: Bool = false
+    var holdFired: Bool = false
+    var lastDragPoint: CGPoint
+    var savedCursorPosition: CGPoint = .zero
+
+    init(beginPoint: CGPoint) {
+        self.beginPoint = beginPoint
+        self.lastDragPoint = beginPoint
+    }
+}
+var currentGesture: Gesture? = nil
+var holdTimer: DispatchSourceTimer? = nil
+
+let longPressDurationMs: Int = 500     // 500ms — seuil iOS/Android classique
+let dragMoveThresholdPx: CGFloat = 4   // pixels écran — tout mouvement faible compte comme drag
+
+// ============================================
 // Mode de fonctionnement
 // ============================================
 enum ClickMode {
@@ -69,6 +96,166 @@ func convertToScreenCoordinates(rawX: Int, rawY: Int) -> CGPoint {
     let screenY = screenOffsetY + (normalizedY * screenHeight)
     
     return CGPoint(x: screenX, y: screenY)
+}
+
+// ============================================
+// Helpers bas-niveau pour les actions de geste
+// ============================================
+
+/// Sauvegarde la position du curseur dans `gesture.savedCursorPosition`, cache le
+/// curseur, le téléporte au point cible, et poste un mouseMoved pour notifier les
+/// apps qui écoutent le flux d'événements (Moonlight, RDP/VNC, jeux en streaming).
+func beginCursorWarp(to point: CGPoint, gesture: inout Gesture) {
+    let nsPos = NSEvent.mouseLocation
+    let mainH = NSScreen.screens[0].frame.height
+    gesture.savedCursorPosition = CGPoint(x: nsPos.x, y: mainH - nsPos.y)
+
+    CGDisplayHideCursor(CGMainDisplayID())
+    CGWarpMouseCursorPosition(point)
+    usleep(10_000)
+
+    if let move = CGEvent(mouseEventSource: nil,
+                          mouseType: .mouseMoved,
+                          mouseCursorPosition: point,
+                          mouseButton: .left) {
+        move.post(tap: .cghidEventTap)
+        usleep(10_000)
+    }
+}
+
+/// Téléporte le curseur de retour à sa position originale et le réaffiche.
+func endCursorWarp(gesture: Gesture) {
+    usleep(10_000)
+    CGWarpMouseCursorPosition(gesture.savedCursorPosition)
+    CGDisplayShowCursor(CGMainDisplayID())
+}
+
+/// Poste un CGEvent souris simple via cghidEventTap.
+func postMouseEvent(_ type: CGEventType, at point: CGPoint, button: CGMouseButton) {
+    guard let event = CGEvent(mouseEventSource: nil,
+                              mouseType: type,
+                              mouseCursorPosition: point,
+                              mouseButton: button) else { return }
+    event.post(tap: .cghidEventTap)
+}
+
+// ============================================
+// Actions de geste
+// ============================================
+
+func gestureBegin(at point: CGPoint, gesture: inout Gesture) {
+    // No-op pour moveCursorAndClick : la préparation se fait au moment du clic.
+}
+
+func gestureTap(at point: CGPoint, gesture: inout Gesture) {
+    let now = Date()
+    guard now.timeIntervalSince(lastClickTime) > debounceInterval else { return }
+    lastClickTime = now
+
+    beginCursorWarp(to: point, gesture: &gesture)
+    postMouseEvent(.leftMouseDown, at: point, button: .left)
+    usleep(20_000)
+    postMouseEvent(.leftMouseUp, at: point, button: .left)
+    endCursorWarp(gesture: gesture)
+
+    print("🖱️  Tap → left click @ (\(Int(point.x)), \(Int(point.y)))")
+}
+
+func gestureLongPress(at point: CGPoint, gesture: inout Gesture) {
+    beginCursorWarp(to: point, gesture: &gesture)
+    postMouseEvent(.rightMouseDown, at: point, button: .right)
+    usleep(20_000)
+    postMouseEvent(.rightMouseUp, at: point, button: .right)
+    endCursorWarp(gesture: gesture)
+
+    print("🖱️  Long-press → right click @ (\(Int(point.x)), \(Int(point.y)))")
+}
+
+func gestureDragBegin(at point: CGPoint, gesture: inout Gesture) {
+    beginCursorWarp(to: point, gesture: &gesture)
+    postMouseEvent(.leftMouseDown, at: point, button: .left)
+    print("🖱️  Drag start @ (\(Int(point.x)), \(Int(point.y)))")
+}
+
+func gestureDragMove(to point: CGPoint, gesture: inout Gesture) {
+    CGWarpMouseCursorPosition(point)
+    postMouseEvent(.leftMouseDragged, at: point, button: .left)
+    gesture.lastDragPoint = point
+}
+
+func gestureDragEnd(at point: CGPoint, gesture: Gesture) {
+    postMouseEvent(.leftMouseUp, at: point, button: .left)
+    endCursorWarp(gesture: gesture)
+    print("🖱️  Drag end @ (\(Int(point.x)), \(Int(point.y)))")
+}
+
+// ============================================
+// Hold timer & machine à états
+// ============================================
+
+func scheduleHoldTimer() {
+    holdTimer?.cancel()
+    let t = DispatchSource.makeTimerSource(queue: .main)
+    t.schedule(deadline: .now() + .milliseconds(longPressDurationMs))
+    t.setEventHandler {
+        guard var g = currentGesture, !g.dragActive, !g.holdFired else { return }
+        g.holdFired = true
+        gestureLongPress(at: g.beginPoint, gesture: &g)
+        currentGesture = g
+    }
+    t.resume()
+    holdTimer = t
+}
+
+func cancelHoldTimer() {
+    holdTimer?.cancel()
+    holdTimer = nil
+}
+
+func handleTouchTransition(wasTouching: Bool, isTouching: Bool, screenPoint: CGPoint) {
+    switch (wasTouching, isTouching) {
+    case (false, true):
+        // Touch begin : on diffère toute action. Hold timer ou mouvement décident.
+        var g = Gesture(beginPoint: screenPoint)
+        gestureBegin(at: screenPoint, gesture: &g)
+        currentGesture = g
+        scheduleHoldTimer()
+
+    case (true, true):
+        // Touch move : franchit-on le seuil de drag ?
+        guard var g = currentGesture else { return }
+        if g.holdFired { return } // right click déjà émis
+
+        if !g.dragActive {
+            let dx = screenPoint.x - g.beginPoint.x
+            let dy = screenPoint.y - g.beginPoint.y
+            if (dx*dx + dy*dy) > (dragMoveThresholdPx * dragMoveThresholdPx) {
+                cancelHoldTimer()
+                g.dragActive = true
+                gestureDragBegin(at: g.beginPoint, gesture: &g)
+            }
+        }
+
+        if g.dragActive {
+            gestureDragMove(to: screenPoint, gesture: &g)
+        }
+        currentGesture = g
+
+    case (true, false):
+        // Touch end : tap / fin de drag / hold déjà émis.
+        cancelHoldTimer()
+        guard var g = currentGesture else { return }
+        currentGesture = nil
+
+        if g.dragActive {
+            gestureDragEnd(at: screenPoint, gesture: g)
+        } else if !g.holdFired {
+            gestureTap(at: screenPoint, gesture: &g)
+        }
+
+    default:
+        break
+    }
 }
 
 func injectClick(at point: CGPoint) {
@@ -191,23 +378,41 @@ func hidInputCallback(context: UnsafeMutableRawPointer?,
     }
     
     // Détecter le toucher (Tip Switch OU Button 1)
-    // Le Xeneon Edge utilise Button 1 (usagePage 0x09, usage 0x01) au lieu de Tip Switch
-    let isTouchEvent = (usagePage == 0x0D && usage == 0x42) || (usagePage == 0x09 && usage == 0x01)
+    // Le Xeneon Edge utilise Button 1 (usagePage 0x09, usage 0x01) au lieu de Tip Switch.
+    // IMPORTANT : le touchscreen n'émet Button 1 QUE sur transition (touch begin = 1,
+    // touch end = 0). Pendant un maintien, on reçoit uniquement des updates X/Y. Pour
+    // détecter les mouvements/drag il faut donc aussi dispatcher sur les coord updates.
+    let isTouchButton = (usagePage == 0x0D && usage == 0x42) || (usagePage == 0x09 && usage == 0x01)
+    let isCoordUpdate = (usagePage == 0x01 && (usage == 0x30 || usage == 0x31))
 
-    if isTouchEvent {
+    let screenPoint = convertToScreenCoordinates(rawX: Int(currentX), rawY: Int(currentY))
+
+    if isTouchButton {
         let wasTouching = isTouching
         isTouching = intValue != 0
 
-        if isTouching && !wasTouching {
-            // Nouveau toucher → clic
-            let screenPoint = convertToScreenCoordinates(rawX: Int(currentX), rawY: Int(currentY))
-            injectClick(at: screenPoint)
-        } else if isTouching && wasTouching {
-            // Glissement → drag
-            let screenPoint = convertToScreenCoordinates(rawX: Int(currentX), rawY: Int(currentY))
-            injectDrag(to: screenPoint)
+        if clickMode == .clickInPlace {
+            // Comportement historique non-modifié pour ce mode.
+            switch (wasTouching, isTouching) {
+            case (false, true): injectClick(at: screenPoint)
+            default: break
+            }
+        } else {
+            handleTouchTransition(wasTouching: wasTouching,
+                                   isTouching: isTouching,
+                                   screenPoint: screenPoint)
         }
-        // Si relâché, on ne fait rien (le mouseUp a déjà été envoyé)
+    } else if isCoordUpdate && isTouching {
+        // Update X ou Y pendant un maintien = mouvement. Une vraie "frame" HID arrive en
+        // deux callbacks (X puis Y), donc on dispatch potentiellement deux fois par frame
+        // physique — inoffensif : la machine à états gère le drag idempotemment.
+        if clickMode == .clickInPlace {
+            injectDrag(to: screenPoint)
+        } else {
+            handleTouchTransition(wasTouching: true,
+                                   isTouching: true,
+                                   screenPoint: screenPoint)
+        }
     }
 }
 
