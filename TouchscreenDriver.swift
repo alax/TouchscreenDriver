@@ -84,8 +84,8 @@ struct Gesture {
 var currentGesture: Gesture? = nil
 var holdTimer: DispatchSourceTimer? = nil
 
-let longPressDurationMs: Int = 500     // 500ms — seuil iOS/Android classique
-let dragMoveThresholdPx: CGFloat = 4   // pixels écran — tout mouvement faible compte comme drag
+var longPressDurationMs: Int = 500     // 500ms — surchargeable via --long-press=MS
+var dragMoveThresholdPx: CGFloat = 4   // pixels écran — surchargeable via --drag-threshold=PX
 
 // ============================================
 // Mode de fonctionnement
@@ -840,10 +840,79 @@ func checkAccessibilityPermission() -> Bool {
 }
 
 // ============================================
+// Parsing des arguments CLI
+// ============================================
+
+func printUsage() {
+    let exe = (CommandLine.arguments.first as NSString?)?.lastPathComponent ?? "TouchscreenDriver"
+    print("""
+    Usage: \(exe) [options]
+
+    Options :
+      --mode=MODE             Mode de clic (défaut : warp)
+                                warp        → téléporte le curseur puis clique (visible).
+                                              Nécessaire pour reposit. de fenêtres et
+                                              apps OpenGL/jeux.
+                                background  → events per-pid, ne bouge JAMAIS le curseur.
+                                              Idéal touchscreen secondaire ; les drags
+                                              fonctionnent in-app mais pas pour bouger
+                                              les fenêtres elles-mêmes.
+      --long-press=MS         Durée de tap-and-hold pour right click (défaut : 500ms)
+      --drag-threshold=PX     Mouvement min. avant qu'un tap devienne drag (défaut : 4px)
+      -h, --help              Affiche cette aide
+
+    Exemples :
+      \(exe)                              # warp mode (compat avec versions précédentes)
+      \(exe) --mode=background            # nouveau mode sans curseur volé
+      \(exe) --mode=background --long-press=600
+    """)
+}
+
+func parseCLIArgs() {
+    for arg in CommandLine.arguments.dropFirst() {
+        if arg == "-h" || arg == "--help" {
+            printUsage()
+            exit(0)
+        } else if arg.hasPrefix("--mode=") {
+            let v = String(arg.dropFirst("--mode=".count)).lowercased()
+            switch v {
+            case "background", "bg":
+                clickMode = .backgroundClick
+            case "warp", "cursor", "movecursor", "move":
+                clickMode = .moveCursorAndClick
+            default:
+                print("❌ Mode inconnu : \(v). Modes valides : background, warp")
+                exit(1)
+            }
+        } else if arg.hasPrefix("--long-press=") {
+            let v = String(arg.dropFirst("--long-press=".count))
+            guard let ms = Int(v), ms >= 100, ms <= 5000 else {
+                print("❌ --long-press doit être un entier entre 100 et 5000 (ms). Reçu : \(v)")
+                exit(1)
+            }
+            longPressDurationMs = ms
+        } else if arg.hasPrefix("--drag-threshold=") {
+            let v = String(arg.dropFirst("--drag-threshold=".count))
+            guard let px = Double(v), px >= 1, px <= 100 else {
+                print("❌ --drag-threshold doit être un nombre entre 1 et 100 (pixels). Reçu : \(v)")
+                exit(1)
+            }
+            dragMoveThresholdPx = CGFloat(px)
+        } else {
+            print("❌ Argument inconnu : \(arg)")
+            printUsage()
+            exit(1)
+        }
+    }
+}
+
+// ============================================
 // Programme principal
 // ============================================
 
 func main() {
+    parseCLIArgs()
+
     print("""
     ╔════════════════════════════════════════════════════════════╗
     ║   Touchscreen Driver - Corsair Xeneon Edge      v1.3.0     ║
