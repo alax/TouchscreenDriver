@@ -94,6 +94,20 @@ func injectClick(at point: CGPoint) {
         // Petit délai pour que le système enregistre la position
         usleep(10000) // 10ms
 
+        // Poster un mouseMoved explicite : CGWarpMouseCursorPosition est une
+        // API de positionnement, pas un CGEvent — elle déplace le curseur mais
+        // ne génère AUCUN événement de mouvement. Les apps qui écoutent le
+        // flux d'événements (Moonlight, jeux en streaming, RDP/VNC, anti-cheat)
+        // ratent donc complètement le déplacement. On poste un mouseMoved
+        // CGEvent via cghidEventTap pour qu'elles voient le curseur arriver.
+        if let moveEvent = CGEvent(mouseEventSource: nil,
+                                    mouseType: .mouseMoved,
+                                    mouseCursorPosition: point,
+                                    mouseButton: .left) {
+            moveEvent.post(tap: .cghidEventTap)
+            usleep(10000) // 10ms pour que l'app traite le mouvement avant le clic
+        }
+
     case .clickInPlace:
         break // Ne pas bouger le curseur
     }
